@@ -1,0 +1,625 @@
+import hashlib
+import html
+import io
+import json
+import shutil
+import time
+from pathlib import Path
+from urllib.parse import parse_qs, quote, unquote, urlparse
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    import pymupdf as fitz
+except ImportError:
+    try:
+        import fitz
+    except ImportError:
+        fitz = None
+
+ROOT = Path(r"C:\panda_video")
+CACHE_DIR = ROOT / ".panda_cache"
+START_TIME = time.time()
+VIDEO_EXTS = {".mp4", ".webm", ".mkv", ".mov"}
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+
+FAVICON_SVG = (
+    b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#38bdf8">'
+    b'<circle cx="12" cy="12" r="10"/></svg>'
+)
+
+ICONS = {
+    "hub": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1v-9.5Z"/></svg>',
+    "prev": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m15 18-6-6 6-6"/></svg>',
+    "next": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 6 6 6-6 6"/></svg>',
+    "zoom_in": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35M11 8v6M8 11h6"/></svg>',
+    "zoom_out": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35M8 11h6"/></svg>',
+    "reset": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>',
+    "dl": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 20h16"/></svg>',
+    "pdf": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>',
+    "more": '<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>',
+}
+
+
+def pdf_key(pdf_path: Path) -> str:
+    st = pdf_path.stat()
+    raw = f"{pdf_path.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8")
+    return hashlib.sha1(raw).hexdigest()[:16]
+
+
+def render_pdf_page_png(pdf_path: Path, page_idx: int, dpi: int = 130) -> Path | None:
+    if fitz is None:
+        return None
+    key = pdf_key(pdf_path)
+    out_dir = CACHE_DIR / key
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / f"p_{page_idx + 1}_d{dpi}.png"
+    if out.exists():
+        return out
+    try:
+        with fitz.open(pdf_path) as doc:
+            if page_idx < 0 or page_idx >= len(doc):
+                return None
+            pix = doc[page_idx].get_pixmap(dpi=dpi)
+            pix.save(str(out))
+        return out
+    except Exception:
+        return None
+
+
+def extract_single_page_pdf(pdf_path: Path, page_idx: int) -> bytes | None:
+    if fitz is None:
+        return None
+    try:
+        with fitz.open(pdf_path) as src:
+            if page_idx < 0 or page_idx >= len(src):
+                return None
+            dst = fitz.open()
+            dst.insert_pdf(src, from_page=page_idx, to_page=page_idx)
+            buf = io.BytesIO()
+            dst.save(buf)
+            dst.close()
+            return buf.getvalue()
+    except Exception:
+        return None
+
+
+def safe_resolve_pdf(rel_name: str) -> Path | None:
+    target = (ROOT / rel_name).resolve()
+    if ROOT.resolve() not in target.parents and target != ROOT.resolve():
+        return None
+    if target.is_file() and target.suffix.lower() == ".pdf":
+        return target
+    return None
+
+
+def build_hub_html() -> bytes:
+    files = sorted([p for p in ROOT.iterdir() if p.is_file() and p.name != "panda_hub.py"])
+    cards = []
+    for p in files:
+        ext = p.suffix.lower()
+        name_esc = html.escape(p.name)
+        url_q = quote(p.name)
+
+        if ext in VIDEO_EXTS:
+            badge = "VIDEO"
+            media = f'<video controls preload="metadata" playsinline src="/{url_q}"></video>'
+            actions = f'<a class="btn" href="/{url_q}" download>{ICONS["dl"]} Download</a>'
+        elif ext in IMAGE_EXTS:
+            badge = "PHOTO"
+            media = f'<a href="/{url_q}" target="_blank"><img src="/{url_q}" alt="{name_esc}" loading="lazy"></a>'
+            actions = f'<a class="btn" href="/{url_q}" download>{ICONS["dl"]} Download</a>'
+        elif ext == ".pdf":
+            badge = "PDF"
+            thumb = render_pdf_page_png(p, 0, dpi=100)
+            if thumb:
+                t_url = f"/_pdf_page/{url_q}?page=1&dpi=100"
+                media = f'<a href="/pdf-view/{url_q}"><img src="{t_url}" alt="{name_esc}" loading="lazy"></a>'
+            else:
+                media = f'<div class="file-box"><a href="/pdf-view/{url_q}">{ICONS["pdf"]} Open Viewer</a></div>'
+            actions = (
+                f'<a class="btn" href="/pdf-view/{url_q}">{ICONS["pdf"]} Reader</a>'
+                f'<a class="btn ghost" href="/{url_q}" download>{ICONS["dl"]} Full PDF</a>'
+            )
+        else:
+            badge = "FILE"
+            media = f'<div class="file-box"><a href="/{url_q}">{name_esc}</a></div>'
+            actions = f'<a class="btn ghost" href="/{url_q}" download>{ICONS["dl"]} Download</a>'
+
+        cards.append(f"""
+        <article class="card">
+          <div class="media">{media}</div>
+          <div class="meta">
+            <div class="row"><span class="badge">{badge}</span><div class="filename" title="{name_esc}">{name_esc}</div></div>
+            <div class="actions">{actions}</div>
+          </div>
+        </article>
+        """)
+
+    page = f"""<!doctype html>
+<html lang="hi">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Panda Media Hub</title>
+  <style>
+    :root {{ --bg:#070a10; --panel:rgba(17,24,39,.86); --line:rgba(148,163,184,.18); --accent:#38bdf8; --accent2:#f59e0b; --text:#f8fafc; --muted:#94a3b8; }}
+    * {{ box-sizing:border-box; }}
+    body {{ margin:0; padding:16px; background:radial-gradient(circle at 15% 0%, #132238 0%, var(--bg) 55%); color:var(--text); font-family:system-ui,-apple-system,sans-serif; }}
+    .hdr {{ display:flex; align-items:center; justify-content:space-between; gap:12px; padding:14px 16px; border:1px solid var(--line); border-radius:16px; background:var(--panel); backdrop-filter:blur(12px); margin-bottom:16px; }}
+    .brand {{ display:flex; align-items:center; gap:10px; font-weight:800; letter-spacing:.3px; }}
+    .panda-dot {{ width:12px; height:12px; border-radius:50%; background:linear-gradient(135deg,var(--accent),var(--accent2)); box-shadow:0 0 14px var(--accent); }}
+    .subpath {{ color:var(--muted); font-size:12px; }}
+    .grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(275px,1fr)); gap:14px; }}
+    .card {{ background:var(--panel); border:1px solid var(--line); border-radius:16px; overflow:hidden; box-shadow:0 12px 30px rgba(0,0,0,.35); }}
+    .media video, .media img {{ width:100%; aspect-ratio:16/9; object-fit:cover; display:block; background:#fff; }}
+    .file-box {{ aspect-ratio:16/9; display:flex; align-items:center; justify-content:center; gap:8px; padding:14px; background:#0b111c; }}
+    .file-box a {{ color:#7dd3fc; text-decoration:none; display:inline-flex; align-items:center; gap:6px; }}
+    .meta {{ padding:12px; display:flex; flex-direction:column; gap:10px; }}
+    .row {{ display:flex; align-items:center; gap:8px; }}
+    .badge {{ font-size:10px; font-weight:800; letter-spacing:.6px; padding:4px 8px; border-radius:999px; background:rgba(56,189,248,.16); color:#7dd3fc; border:1px solid rgba(56,189,248,.35); }}
+    .filename {{ font-size:13px; font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
+    .actions {{ display:flex; gap:8px; flex-wrap:wrap; }}
+    .btn {{ display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:700; padding:7px 12px; border-radius:10px; background:linear-gradient(135deg,#0284c7,#2563eb); color:#fff; text-decoration:none; border:1px solid rgba(255,255,255,.12); }}
+    .btn.ghost {{ background:rgba(30,41,59,.85); color:#e2e8f0; }}
+    svg {{ width:15px; height:15px; flex-shrink:0; }}
+  </style>
+</head>
+<body>
+  <header class="hdr">
+    <div class="brand"><span class="panda-dot"></span><span>PANDA HUB</span></div>
+    <div class="subpath">C:\\panda_video</div>
+  </header>
+  <main class="grid">{''.join(cards) or '<p>कोई फ़ाइल नहीं मिली।</p>'}</main>
+</body>
+</html>"""
+    return page.encode("utf-8")
+
+
+def build_pdf_viewer_html(pdf_path: Path) -> bytes:
+    total_pages = 0
+    if fitz is not None:
+        with fitz.open(pdf_path) as doc:
+            total_pages = len(doc)
+    name_esc = html.escape(pdf_path.name)
+    url_q = quote(pdf_path.name)
+
+    html_doc = f"""<!doctype html>
+<html lang="hi">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{name_esc} — Ghost Edge Reader</title>
+  <style>
+    :root {{ --bg:#05080f; --glass:rgba(10,16,30,.72); --line:rgba(148,163,184,.18); --accent:#38bdf8; --accent2:#f59e0b; --text:#f8fafc; --muted:#94a3b8; }}
+    * {{ box-sizing:border-box; }}
+    body {{ margin:0; padding:10px 10px 84px; background:radial-gradient(circle at 50% -15%, #162844 0%, var(--bg) 62%); color:var(--text); font-family:system-ui,-apple-system,sans-serif; }}
+
+    .top-ghost {{ position:sticky; top:10px; z-index:30; display:flex; align-items:center; justify-content:space-between; gap:8px;
+                 padding:8px 10px; border-radius:999px; background:var(--glass); border:1px solid var(--line);
+                 backdrop-filter:blur(16px); box-shadow:0 12px 30px rgba(0,0,0,.45); margin-bottom:10px; }}
+    .chip {{ display:inline-flex; align-items:center; gap:6px; height:34px; padding:0 12px; border-radius:999px;
+            border:1px solid var(--line); background:rgba(30,41,59,.78); color:var(--text); font-size:12px; font-weight:800; text-decoration:none; cursor:pointer; }}
+    .status-dot {{ font-size:11px; color:var(--muted); padding-right:4px; }}
+
+    .stage-wrap {{ position:relative; border-radius:22px; overflow:hidden; border:1px solid var(--line); background:#090e19; height:74vh; box-shadow:0 18px 46px rgba(0,0,0,.5); }}
+    .stage-counter {{ position:absolute; top:12px; right:12px; z-index:25; padding:6px 12px; border-radius:999px;
+                      background:rgba(2,6,23,.82); border:1px solid rgba(148,163,184,.28); color:#f8fafc;
+                      font-size:12px; font-weight:800; backdrop-filter:blur(10px); pointer-events:none; }}
+    .viewport {{ position:relative; overflow:hidden; width:100%; height:100%; padding:10px; display:flex; justify-content:center; align-items:center; touch-action:none; }}
+    .shimmer {{ position:absolute; inset:10px; border-radius:14px; background:linear-gradient(90deg, rgba(30,41,59,.35) 25%, rgba(56,189,248,.14) 50%, rgba(30,41,59,.35) 75%);
+                background-size:220% 100%; animation:sweep 1.2s infinite linear; pointer-events:none; opacity:0; transition:opacity .2s; }}
+    .viewport.loading .shimmer {{ opacity:1; }}
+    @keyframes sweep {{ 0% {{ background-position:100% 0; }} 100% {{ background-position:-100% 0; }} }}
+    .page-img {{ max-width:100%; max-height:100%; width:auto; height:auto; object-fit:contain; background:#fff; border-radius:10px;
+                 box-shadow:0 12px 30px rgba(0,0,0,.5); transform-origin:center center; will-change:transform; user-select:none; -webkit-user-drag:none; }}
+    .viewport.loading .page-img {{ opacity:.35; }}
+
+    .edge-zone {{ position:absolute; top:0; bottom:0; width:42px; z-index:20; display:flex; align-items:center; justify-content:center;
+                 border:0; background:transparent; color:rgba(248,250,252,.55);
+                 cursor:pointer; -webkit-tap-highlight-color:transparent; outline:none; transition:opacity .18s, color .18s; }}
+    .edge-zone.right {{ right:0; }}
+    .edge-zone.left {{ left:0; }}
+    .edge-zone:hover, .edge-zone:active, .edge-zone:focus {{ color:#f8fafc; background:transparent; box-shadow:none; }}
+    .edge-zone:disabled {{ opacity:.15; cursor:not-allowed; }}
+    .stage-wrap.zoomed .edge-zone {{ opacity:0; pointer-events:none; }}
+
+    .bottom-pill {{ position:fixed; left:50%; bottom:14px; transform:translateX(-50%); z-index:35;
+                  display:flex; align-items:center; gap:10px; padding:9px 16px; border-radius:999px;
+                  background:var(--glass); border:1px solid rgba(255,255,255,.16); backdrop-filter:blur(20px);
+                  box-shadow:0 16px 40px rgba(0,0,0,.6); color:#f8fafc; font-size:12px; font-weight:800; cursor:pointer; }}
+
+    .backdrop {{ position:fixed; inset:0; z-index:45; background:rgba(2,6,23,.62); backdrop-filter:blur(4px); display:none; }}
+    .backdrop.open {{ display:block; }}
+    .sheet {{ position:fixed; left:50%; bottom:0; transform:translate(-50%, 100%); z-index:50; width:min(640px, 100%);
+             background:#0c1424; border:1px solid var(--line); border-radius:24px 24px 0 0; padding:16px 16px 24px;
+             box-shadow:0 -18px 50px rgba(0,0,0,.7); transition:transform .24s ease; }}
+    .sheet.open {{ transform:translate(-50%, 0); }}
+    .sheet-head {{ display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:12px; }}
+    .sheet-title {{ font-size:13px; font-weight:800; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
+    .sheet-grid {{ display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px; }}
+    .btn {{ display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:38px; padding:0 12px; border-radius:12px;
+            border:1px solid var(--line); background:rgba(30,41,59,.9); color:var(--text); font-size:12px; font-weight:700; text-decoration:none; cursor:pointer; }}
+    .btn.primary {{ background:linear-gradient(135deg,#0284c7,#2563eb); border-color:rgba(255,255,255,.15); }}
+    .jump {{ width:82px; height:38px; border-radius:12px; border:1px solid rgba(245,158,11,.45); background:#020617; color:#fef3c7; font-size:13px; font-weight:800; text-align:center; outline:none; }}
+    svg {{ width:16px; height:16px; flex-shrink:0; }}
+  </style>
+</head>
+<body>
+  <header class="top-ghost">
+    <a class="chip" href="/">{ICONS["hub"]} Hub</a>
+    <span class="status-dot" id="statusText">Loading</span>
+    <button class="chip" type="button" onclick="toggleSheet(true)" aria-label="More options">{ICONS["more"]}</button>
+  </header>
+
+  <section class="stage-wrap" id="stageWrap">
+    <span class="stage-counter" id="counter">1 / {max(1, total_pages)}</span>
+    <button class="edge-zone left" id="prevBtn" type="button" onclick="step(-1)" title="Previous Page">{ICONS["prev"]}</button>
+    <div class="viewport loading" id="viewport">
+      <div class="shimmer"></div>
+      <img class="page-img" id="pageImg" src="/_pdf_page/{url_q}?page=1&dpi=130" alt="Page 1">
+    </div>
+    <button class="edge-zone right" id="nextBtn" type="button" onclick="step(1)" title="Next Page">{ICONS["next"]}</button>
+  </section>
+
+  <button class="bottom-pill" type="button" onclick="toggleSheet(true)">
+    {ICONS["dl"]} <span id="pillText">Save Page 1</span>
+  </button>
+
+  <div class="backdrop" id="backdrop" onclick="toggleSheet(false)"></div>
+  <aside class="sheet" id="sheet" aria-label="Reader Tools">
+    <div class="sheet-head">
+      <span class="sheet-title">{name_esc}</span>
+      <button class="btn" type="button" onclick="toggleSheet(false)">Close</button>
+    </div>
+    <div class="sheet-grid">
+      <input class="jump" id="jumpInput" type="number" min="1" max="{max(1, total_pages)}" value="1" placeholder="Page #" aria-label="Jump to page">
+      <button class="btn" type="button" onclick="adjZoom(-0.25)" title="Zoom Out">{ICONS["zoom_out"]}</button>
+      <button class="btn" type="button" id="zoomLabel" onclick="setZoom(1, 0, 0)" title="Reset Zoom">{ICONS["reset"]} <span id="zoomText">100%</span></button>
+      <button class="btn" type="button" onclick="adjZoom(0.25)" title="Zoom In">{ICONS["zoom_in"]}</button>
+    </div>
+    <div class="sheet-grid">
+      <a class="btn primary" id="dlPdfBtn" href="/_pdf_page_pdf/{url_q}?page=1">{ICONS["dl"]} <span id="dlPdfText">Page 1 (PDF)</span></a>
+      <a class="btn" id="dlPngBtn" href="/_pdf_page/{url_q}?page=1&dpi=160&download=1">{ICONS["dl"]} <span id="dlPngText">Page 1 (PNG)</span></a>
+      <a class="btn" href="/{url_q}" download>{ICONS["dl"]} Full PDF</a>
+    </div>
+  </aside>
+
+  <script>
+    const totalPages = {total_pages};
+    const fileQ = "{url_q}";
+    let page = 1;
+    let scale = 1;
+    let panX = 0;
+    let panY = 0;
+    let jumpTimer = null;
+    let audioCtx = null;
+    let soundMuted = false;
+
+    const stageWrap = document.getElementById("stageWrap");
+    const imgEl = document.getElementById("pageImg");
+    const viewport = document.getElementById("viewport");
+    const jumpEl = document.getElementById("jumpInput");
+    const dlPdfBtn = document.getElementById("dlPdfBtn");
+    const dlPngBtn = document.getElementById("dlPngBtn");
+    const dlPdfText = document.getElementById("dlPdfText");
+    const dlPngText = document.getElementById("dlPngText");
+    const pillText = document.getElementById("pillText");
+    const zoomText = document.getElementById("zoomText");
+    const sheet = document.getElementById("sheet");
+    const backdrop = document.getElementById("backdrop");
+
+    function playPageSound() {{
+      if (soundMuted) return;
+      try {{
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return;
+        if (!audioCtx) audioCtx = new Ctx();
+        if (audioCtx.state === "suspended") audioCtx.resume();
+
+        const duration = 0.045;
+        const bufferSize = Math.floor(audioCtx.sampleRate * duration);
+        const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+        const data = buffer.getChannelData(0);
+        for (let i = 0; i < bufferSize; i++) {{
+          const env = Math.pow(1 - i / bufferSize, 2.4);
+          data[i] = (Math.random() * 2 - 1) * env;
+        }}
+
+        const noise = audioCtx.createBufferSource();
+        noise.buffer = buffer;
+
+        const filter = audioCtx.createBiquadFilter();
+        filter.type = "bandpass";
+        filter.frequency.setValueAtTime(1900, audioCtx.currentTime);
+        filter.Q.setValueAtTime(1.4, audioCtx.currentTime);
+
+        const gain = audioCtx.createGain();
+        gain.gain.setValueAtTime(0.001, audioCtx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.022, audioCtx.currentTime + 0.006);
+        gain.gain.exponentialRampToValueAtTime(0.0008, audioCtx.currentTime + duration);
+
+        noise.connect(filter);
+        filter.connect(gain);
+        gain.connect(audioCtx.destination);
+        noise.start();
+      }} catch (_) {{}}
+    }}
+
+    function toggleSheet(open) {{
+      sheet.classList.toggle("open", open);
+      backdrop.classList.toggle("open", open);
+    }}
+
+    function clampPan() {{
+      if (scale <= 1.01) {{
+        panX = 0;
+        panY = 0;
+        return;
+      }}
+      const vw = viewport.clientWidth;
+      const vh = viewport.clientHeight;
+      const maxX = Math.max(40, (vw * (scale - 1)) * 0.55);
+      const maxY = Math.max(40, (vh * (scale - 1)) * 0.55);
+      panX = Math.min(maxX, Math.max(-maxX, panX));
+      panY = Math.min(maxY, Math.max(-maxY, panY));
+    }}
+
+    function applyTransform() {{
+      clampPan();
+      imgEl.style.transform = `translate3d(${{panX.toFixed(1)}}px, ${{panY.toFixed(1)}}px, 0) scale(${{scale.toFixed(2)}})`;
+      zoomText.textContent = `${{Math.round(scale * 100)}}%`;
+      stageWrap.classList.toggle("zoomed", scale > 1.05);
+    }}
+
+    function setZoom(val, x = 0, y = 0) {{
+      scale = Math.min(2.4, Math.max(1, +val.toFixed(2)));
+      if (scale <= 1.01) {{
+        panX = 0;
+        panY = 0;
+      }} else {{
+        panX += x;
+        panY += y;
+      }}
+      applyTransform();
+    }}
+
+    function adjZoom(delta) {{
+      setZoom(scale + delta, panX, panY);
+    }}
+
+    function prefetch(p) {{
+      if (p >= 1 && p <= totalPages) {{
+        const pre = new Image();
+        pre.src = `/_pdf_page/${{fileQ}}?page=${{p}}&dpi=130`;
+      }}
+    }}
+
+    function renderPage(target, syncInput = true, withSound = false) {{
+      if (!totalPages) return;
+      const nextPage = Math.min(Math.max(1, parseInt(target, 10) || 1), totalPages);
+      const changed = nextPage !== page;
+      page = nextPage;
+      document.getElementById("counter").textContent = `${{page}} / ${{totalPages}}`;
+      document.getElementById("prevBtn").disabled = page <= 1;
+      document.getElementById("nextBtn").disabled = page >= totalPages;
+      if (syncInput && document.activeElement !== jumpEl) jumpEl.value = page;
+
+      if (withSound && changed) playPageSound();
+
+      setZoom(1, 0, 0);
+      viewport.classList.add("loading");
+      document.getElementById("statusText").textContent = "Rendering";
+      imgEl.alt = `Page ${{page}}`;
+      imgEl.src = `/_pdf_page/${{fileQ}}?page=${{page}}&dpi=130`;
+
+      dlPdfBtn.href = `/_pdf_page_pdf/${{fileQ}}?page=${{page}}`;
+      dlPngBtn.href = `/_pdf_page/${{fileQ}}?page=${{page}}&dpi=160&download=1`;
+      dlPdfText.textContent = `Page ${{page}} (PDF)`;
+      dlPngText.textContent = `Page ${{page}} (PNG)`;
+      pillText.textContent = `Save Page ${{page}}`;
+
+      prefetch(page + 1);
+      prefetch(page - 1);
+    }}
+
+    imgEl.addEventListener("load", () => {{
+      viewport.classList.remove("loading");
+      document.getElementById("statusText").textContent = "Ready";
+    }});
+
+    function step(delta) {{ renderPage(page + delta, true, true); }}
+
+    jumpEl.addEventListener("input", () => {{
+      clearTimeout(jumpTimer);
+      const raw = jumpEl.value.trim();
+      if (!raw) return;
+      jumpTimer = setTimeout(() => renderPage(raw, false, true), 220);
+    }});
+
+    jumpEl.addEventListener("keydown", (e) => {{
+      if (e.key === "Enter") {{
+        clearTimeout(jumpTimer);
+        renderPage(jumpEl.value, true, true);
+      }}
+    }});
+
+    document.addEventListener("keydown", (e) => {{
+      if (e.key === "Escape") toggleSheet(false);
+      if (document.activeElement === jumpEl) return;
+      if (e.key === "ArrowLeft") step(-1);
+      if (e.key === "ArrowRight") step(1);
+    }});
+
+    let dragging = false;
+    let moved = false;
+    let startX = 0, startY = 0;
+    let basePanX = 0, basePanY = 0;
+    let lastTap = 0;
+    let pinchStartDist = 0;
+    let pinchStartScale = 1;
+
+    function dist(t0, t1) {{
+      return Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+    }}
+
+    viewport.addEventListener("touchstart", (e) => {{
+      if (e.touches.length === 2) {{
+        dragging = false;
+        pinchStartDist = dist(e.touches[0], e.touches[1]);
+        pinchStartScale = scale;
+        return;
+      }}
+      if (e.touches.length === 1) {{
+        const t = e.touches[0];
+        dragging = true;
+        moved = false;
+        startX = t.clientX;
+        startY = t.clientY;
+        basePanX = panX;
+        basePanY = panY;
+      }}
+    }}, {{ passive: true }});
+
+    viewport.addEventListener("touchmove", (e) => {{
+      if (e.touches.length === 2 && pinchStartDist > 0) {{
+        e.preventDefault();
+        const ratio = dist(e.touches[0], e.touches[1]) / pinchStartDist;
+        scale = Math.min(2.4, Math.max(1, pinchStartScale * ratio));
+        applyTransform();
+        return;
+      }}
+      if (dragging && e.touches.length === 1 && scale > 1.02) {{
+        e.preventDefault();
+        const t = e.touches[0];
+        const dx = t.clientX - startX;
+        const dy = t.clientY - startY;
+        if (Math.hypot(dx, dy) > 6) moved = true;
+        panX = basePanX + dx;
+        panY = basePanY + dy;
+        applyTransform();
+      }}
+    }}, {{ passive: false }});
+
+    viewport.addEventListener("touchend", (e) => {{
+      if (e.touches.length < 2) pinchStartDist = 0;
+      if (dragging && e.touches.length === 0) {{
+        dragging = false;
+        if (!moved) {{
+          const now = Date.now();
+          if (now - lastTap < 320) {{
+            e.preventDefault();
+            setZoom(scale > 1.05 ? 1 : 1.85, 0, 0);
+            lastTap = 0;
+          }} else {{
+            lastTap = now;
+          }}
+        }}
+      }}
+    }}, {{ passive: false }});
+
+    imgEl.addEventListener("dblclick", () => setZoom(scale > 1.05 ? 1 : 1.85, 0, 0));
+
+    renderPage(1, true, false);
+  </script>
+</body>
+</html>"""
+    return html_doc.encode("utf-8")
+
+
+class HubHandler(SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=str(ROOT), **kwargs)
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        qs = parse_qs(parsed.query)
+
+        if path == "/favicon.ico":
+            self.send_response(200)
+            self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Content-Length", str(len(FAVICON_SVG)))
+            self.end_headers()
+            self.wfile.write(FAVICON_SVG)
+            return
+
+        if path == "/health":
+            usage = shutil.disk_usage(str(ROOT))
+            payload = {
+                "status": "ok",
+                "uptime_sec": int(time.time() - START_TIME),
+                "free_gb": round(usage.free / (1024 ** 3), 2),
+                "root": str(ROOT),
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
+        if path in ("/", "/index.html"):
+            data = build_hub_html()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        if path.startswith("/pdf-view/"):
+            pdf_name = path[len("/pdf-view/"):]
+            pdf_path = safe_resolve_pdf(pdf_name)
+            if not pdf_path:
+                self.send_error(404)
+                return
+            data = build_pdf_viewer_html(pdf_path)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        if path.startswith("/_pdf_page/"):
+            pdf_name = path[len("/_pdf_page/"):]
+            pdf_path = safe_resolve_pdf(pdf_name)
+            page_num = int(qs.get("page", ["1"])[0])
+            dpi = int(qs.get("dpi", ["130"])[0])
+            img_path = render_pdf_page_png(pdf_path, page_num - 1, dpi=dpi) if pdf_path else None
+            if not img_path or not img_path.exists():
+                self.send_error(404)
+                return
+            raw = img_path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            if qs.get("download", ["0"])[0] == "1":
+                self.send_header("Content-Disposition", f'attachment; filename="{pdf_path.stem}_page_{page_num}.png"')
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
+        if path.startswith("/_pdf_page_pdf/"):
+            pdf_name = path[len("/_pdf_page_pdf/"):]
+            pdf_path = safe_resolve_pdf(pdf_name)
+            page_num = int(qs.get("page", ["1"])[0])
+            raw = extract_single_page_pdf(pdf_path, page_num - 1) if pdf_path else None
+            if not raw:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Disposition", f'attachment; filename="{pdf_path.stem}_page_{page_num}.pdf"')
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
+        try:
+            return super().do_GET()
+        except ConnectionResetError:
+            pass
+
+
+if __name__ == "__main__":
+    ThreadingHTTPServer(("0.0.0.0", 8000), HubHandler).serve_forever()
