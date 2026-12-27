@@ -1,0 +1,458 @@
+import hashlib
+import html
+import io
+import json
+import shutil
+import time
+from pathlib import Path
+from urllib.parse import parse_qs, quote, unquote, urlparse
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    import pymupdf as fitz
+except ImportError:
+    try:
+        import fitz
+    except ImportError:
+        fitz = None
+
+ROOT = Path(r"C:\panda_video")
+CACHE_DIR = ROOT / ".panda_cache"
+START_TIME = time.time()
+VIDEO_EXTS = {".mp4", ".webm", ".mkv", ".mov"}
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+
+FAVICON_SVG = (
+    b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#38bdf8">'
+    b'<circle cx="12" cy="12" r="10"/></svg>'
+)
+
+ICONS = {
+    "hub": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1v-9.5Z"/></svg>',
+    "prev": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m15 18-6-6 6-6"/></svg>',
+    "next": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m9 6 6 6-6 6"/></svg>',
+    "zoom_in": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35M11 8v6M8 11h6"/></svg>',
+    "zoom_out": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35M8 11h6"/></svg>',
+    "reset": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>',
+    "dl": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 20h16"/></svg>',
+    "pdf": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>',
+}
+
+
+def pdf_key(pdf_path: Path) -> str:
+    st = pdf_path.stat()
+    raw = f"{pdf_path.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8")
+    return hashlib.sha1(raw).hexdigest()[:16]
+
+
+def render_pdf_page_png(pdf_path: Path, page_idx: int, dpi: int = 125) -> Path | None:
+    if fitz is None:
+        return None
+    key = pdf_key(pdf_path)
+    out_dir = CACHE_DIR / key
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / f"p_{page_idx + 1}_d{dpi}.png"
+    if out.exists():
+        return out
+    try:
+        with fitz.open(pdf_path) as doc:
+            if page_idx < 0 or page_idx >= len(doc):
+                return None
+            pix = doc[page_idx].get_pixmap(dpi=dpi)
+            pix.save(str(out))
+        return out
+    except Exception:
+        return None
+
+
+def extract_single_page_pdf(pdf_path: Path, page_idx: int) -> bytes | None:
+    if fitz is None:
+        return None
+    try:
+        with fitz.open(pdf_path) as src:
+            if page_idx < 0 or page_idx >= len(src):
+                return None
+            dst = fitz.open()
+            dst.insert_pdf(src, from_page=page_idx, to_page=page_idx)
+            buf = io.BytesIO()
+            dst.save(buf)
+            dst.close()
+            return buf.getvalue()
+    except Exception:
+        return None
+
+
+def safe_resolve_pdf(rel_name: str) -> Path | None:
+    target = (ROOT / rel_name).resolve()
+    if ROOT.resolve() not in target.parents and target != ROOT.resolve():
+        return None
+    if target.is_file() and target.suffix.lower() == ".pdf":
+        return target
+    return None
+
+
+def build_hub_html() -> bytes:
+    files = sorted([p for p in ROOT.iterdir() if p.is_file() and p.name != "panda_hub.py"])
+    cards = []
+    for p in files:
+        ext = p.suffix.lower()
+        name_esc = html.escape(p.name)
+        url_q = quote(p.name)
+
+        if ext in VIDEO_EXTS:
+            badge = "VIDEO"
+            media = f'<video controls preload="metadata" playsinline src="/{url_q}"></video>'
+            actions = f'<a class="btn" href="/{url_q}" download>{ICONS["dl"]} Download</a>'
+        elif ext in IMAGE_EXTS:
+            badge = "PHOTO"
+            media = f'<a href="/{url_q}" target="_blank"><img src="/{url_q}" alt="{name_esc}" loading="lazy"></a>'
+            actions = f'<a class="btn" href="/{url_q}" download>{ICONS["dl"]} Download</a>'
+        elif ext == ".pdf":
+            badge = "PDF"
+            thumb = render_pdf_page_png(p, 0, dpi=100)
+            if thumb:
+                t_url = f"/_pdf_page/{url_q}?page=1&dpi=100"
+                media = f'<a href="/pdf-view/{url_q}"><img src="{t_url}" alt="{name_esc}" loading="lazy"></a>'
+            else:
+                media = f'<div class="file-box"><a href="/pdf-view/{url_q}">{ICONS["pdf"]} Open Viewer</a></div>'
+            actions = (
+                f'<a class="btn" href="/pdf-view/{url_q}">{ICONS["pdf"]} Reader</a>'
+                f'<a class="btn ghost" href="/{url_q}" download>{ICONS["dl"]} Full PDF</a>'
+            )
+        else:
+            badge = "FILE"
+            media = f'<div class="file-box"><a href="/{url_q}">{name_esc}</a></div>'
+            actions = f'<a class="btn ghost" href="/{url_q}" download>{ICONS["dl"]} Download</a>'
+
+        cards.append(f"""
+        <article class="card">
+          <div class="media">{media}</div>
+          <div class="meta">
+            <div class="row"><span class="badge">{badge}</span><div class="filename" title="{name_esc}">{name_esc}</div></div>
+            <div class="actions">{actions}</div>
+          </div>
+        </article>
+        """)
+
+    page = f"""<!doctype html>
+<html lang="hi">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Panda Media Hub</title>
+  <style>
+    :root {{ --bg:#070a10; --panel:rgba(17,24,39,.86); --line:rgba(148,163,184,.18); --accent:#38bdf8; --accent2:#f59e0b; --text:#f8fafc; --muted:#94a3b8; }}
+    * {{ box-sizing:border-box; }}
+    body {{ margin:0; padding:16px; background:radial-gradient(circle at 15% 0%, #132238 0%, var(--bg) 55%); color:var(--text); font-family:system-ui,-apple-system,sans-serif; }}
+    .hdr {{ display:flex; align-items:center; justify-content:space-between; gap:12px; padding:14px 16px; border:1px solid var(--line); border-radius:16px; background:var(--panel); backdrop-filter:blur(12px); margin-bottom:16px; }}
+    .brand {{ display:flex; align-items:center; gap:10px; font-weight:800; letter-spacing:.3px; }}
+    .panda-dot {{ width:12px; height:12px; border-radius:50%; background:linear-gradient(135deg,var(--accent),var(--accent2)); box-shadow:0 0 14px var(--accent); }}
+    .subpath {{ color:var(--muted); font-size:12px; }}
+    .grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(275px,1fr)); gap:14px; }}
+    .card {{ background:var(--panel); border:1px solid var(--line); border-radius:16px; overflow:hidden; box-shadow:0 12px 30px rgba(0,0,0,.35); }}
+    .media video, .media img {{ width:100%; aspect-ratio:16/9; object-fit:cover; display:block; background:#fff; }}
+    .file-box {{ aspect-ratio:16/9; display:flex; align-items:center; justify-content:center; gap:8px; padding:14px; background:#0b111c; }}
+    .file-box a {{ color:#7dd3fc; text-decoration:none; display:inline-flex; align-items:center; gap:6px; }}
+    .meta {{ padding:12px; display:flex; flex-direction:column; gap:10px; }}
+    .row {{ display:flex; align-items:center; gap:8px; }}
+    .badge {{ font-size:10px; font-weight:800; letter-spacing:.6px; padding:4px 8px; border-radius:999px; background:rgba(56,189,248,.16); color:#7dd3fc; border:1px solid rgba(56,189,248,.35); }}
+    .filename {{ font-size:13px; font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
+    .actions {{ display:flex; gap:8px; flex-wrap:wrap; }}
+    .btn {{ display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:700; padding:7px 12px; border-radius:10px; background:linear-gradient(135deg,#0284c7,#2563eb); color:#fff; text-decoration:none; border:1px solid rgba(255,255,255,.12); }}
+    .btn.ghost {{ background:rgba(30,41,59,.85); color:#e2e8f0; }}
+    svg {{ width:15px; height:15px; flex-shrink:0; }}
+  </style>
+</head>
+<body>
+  <header class="hdr">
+    <div class="brand"><span class="panda-dot"></span><span>PANDA HUB</span></div>
+    <div class="subpath">C:\\panda_video</div>
+  </header>
+  <main class="grid">{''.join(cards) or '<p>कोई फ़ाइल नहीं मिली।</p>'}</main>
+</body>
+</html>"""
+    return page.encode("utf-8")
+
+
+def build_pdf_viewer_html(pdf_path: Path) -> bytes:
+    total_pages = 0
+    if fitz is not None:
+        with fitz.open(pdf_path) as doc:
+            total_pages = len(doc)
+    name_esc = html.escape(pdf_path.name)
+    url_q = quote(pdf_path.name)
+
+    html_doc = f"""<!doctype html>
+<html lang="hi">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{name_esc} — Panda Reader</title>
+  <style>
+    :root {{ --bg:#060911; --glass:rgba(12,19,34,.78); --line:rgba(148,163,184,.2); --accent:#38bdf8; --accent2:#f59e0b; --text:#f8fafc; --muted:#94a3b8; --zoom:1; }}
+    * {{ box-sizing:border-box; }}
+    body {{ margin:0; padding:12px 12px 148px; background:radial-gradient(circle at 50% -15%, #1d3557 0%, var(--bg) 60%); color:var(--text); font-family:system-ui,-apple-system,sans-serif; }}
+    .topbar {{ position:sticky; top:10px; z-index:20; display:flex; align-items:center; justify-content:space-between; gap:10px;
+              padding:10px 12px; border-radius:18px; background:var(--glass); border:1px solid var(--line);
+              backdrop-filter:blur(18px); box-shadow:0 14px 36px rgba(0,0,0,.45); margin-bottom:14px; }}
+    .doc-title {{ font-size:13px; font-weight:800; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }}
+    .stage {{ border-radius:20px; border:1px solid var(--line); background:rgba(13,20,36,.78); padding:12px; box-shadow:0 18px 48px rgba(0,0,0,.45); }}
+    .stage-top {{ display:flex; align-items:center; justify-content:space-between; font-size:12px; color:var(--muted); margin-bottom:10px; }}
+    .pill-status {{ padding:3px 9px; border-radius:999px; background:rgba(56,189,248,.14); color:#7dd3fc; border:1px solid rgba(56,189,248,.3); font-weight:700; }}
+    .viewport {{ position:relative; overflow:auto; max-height:68vh; border-radius:14px; background:#0a0f1a; padding:10px; display:flex; justify-content:center; align-items:flex-start; touch-action:manipulation; }}
+    .shimmer {{ position:absolute; inset:10px; border-radius:10px; background:linear-gradient(90deg, rgba(30,41,59,.45) 25%, rgba(56,189,248,.16) 50%, rgba(30,41,59,.45) 75%);
+                background-size:220% 100%; animation:sweep 1.2s infinite linear; pointer-events:none; opacity:0; transition:opacity .2s; }}
+    .viewport.loading .shimmer {{ opacity:1; }}
+    @keyframes sweep {{ 0% {{ background-position:100% 0; }} 100% {{ background-position:-100% 0; }} }}
+    .page-img {{ width:calc(var(--zoom) * 100%); max-width:none; height:auto; background:#fff; border-radius:10px; box-shadow:0 12px 30px rgba(0,0,0,.5); transition:opacity .18s ease; }}
+    .viewport.loading .page-img {{ opacity:.35; }}
+
+    .dock {{ position:fixed; left:50%; bottom:12px; transform:translateX(-50%); z-index:40; width:min(760px, calc(100% - 20px));
+            display:flex; flex-direction:column; gap:8px; padding:10px 12px; border-radius:22px;
+            background:var(--glass); border:1px solid rgba(255,255,255,.16); backdrop-filter:blur(22px);
+            box-shadow:0 20px 50px rgba(0,0,0,.65); }}
+    .dock-row {{ display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap; }}
+    .group {{ display:flex; align-items:center; gap:6px; }}
+    .btn {{ display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:36px; padding:0 11px; border-radius:12px;
+            border:1px solid var(--line); background:rgba(30,41,59,.88); color:var(--text); font-size:12px; font-weight:700; text-decoration:none; cursor:pointer; }}
+    .btn.primary {{ background:linear-gradient(135deg,#0284c7,#2563eb); border-color:rgba(255,255,255,.16); }}
+    .btn:disabled {{ opacity:.35; cursor:not-allowed; }}
+    .counter {{ padding:6px 10px; border-radius:11px; font-size:12px; font-weight:800; background:#020617; border:1px solid rgba(56,189,248,.35); color:#7dd3fc; }}
+    .jump {{ width:66px; height:36px; border-radius:12px; border:1px solid rgba(245,158,11,.45); background:#020617; color:#fef3c7; font-size:13px; font-weight:800; text-align:center; outline:none; }}
+    svg {{ width:16px; height:16px; flex-shrink:0; }}
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <a class="btn" href="/">{ICONS["hub"]} Hub</a>
+    <div class="doc-title">{name_esc}</div>
+    <a class="btn primary" href="/{url_q}" download>{ICONS["dl"]} Full</a>
+  </header>
+
+  <section class="stage">
+    <div class="stage-top">
+      <span id="pageLabel">Page 1 of {total_pages}</span>
+      <span class="pill-status" id="statusText">Loading</span>
+    </div>
+    <div class="viewport loading" id="viewport">
+      <div class="shimmer"></div>
+      <img class="page-img" id="pageImg" src="/_pdf_page/{url_q}?page=1&dpi=130" alt="Page 1">
+    </div>
+  </section>
+
+  <nav class="dock" aria-label="Reader Controls">
+    <div class="dock-row">
+      <div class="group">
+        <button class="btn" id="prevBtn" type="button" onclick="step(-1)" title="Previous Page">{ICONS["prev"]}</button>
+        <span class="counter" id="counter">1 / {max(1, total_pages)}</span>
+        <button class="btn" id="nextBtn" type="button" onclick="step(1)" title="Next Page">{ICONS["next"]}</button>
+        <input class="jump" id="jumpInput" type="number" min="1" max="{max(1, total_pages)}" value="1" placeholder="#" aria-label="Jump to page">
+      </div>
+      <div class="group">
+        <button class="btn" type="button" onclick="adjZoom(-0.2)" title="Zoom Out">{ICONS["zoom_out"]}</button>
+        <button class="btn" type="button" id="zoomLabel" onclick="setZoom(1)" title="Reset Zoom">{ICONS["reset"]} 100%</button>
+        <button class="btn" type="button" onclick="adjZoom(0.2)" title="Zoom In">{ICONS["zoom_in"]}</button>
+      </div>
+    </div>
+    <div class="dock-row">
+      <a class="btn primary" id="dlPdfBtn" href="/_pdf_page_pdf/{url_q}?page=1">{ICONS["dl"]} Page 1 (PDF)</a>
+      <a class="btn" id="dlPngBtn" href="/_pdf_page/{url_q}?page=1&dpi=180&download=1">{ICONS["dl"]} Page 1 (PNG)</a>
+    </div>
+  </nav>
+
+  <script>
+    const totalPages = {total_pages};
+    const fileQ = "{url_q}";
+    let page = 1;
+    let zoom = 1;
+    let jumpTimer = null;
+
+    const imgEl = document.getElementById("pageImg");
+    const viewport = document.getElementById("viewport");
+    const jumpEl = document.getElementById("jumpInput");
+
+    function setZoom(val) {{
+      zoom = Math.min(2.6, Math.max(0.65, +val.toFixed(2)));
+      viewport.style.setProperty("--zoom", zoom);
+      document.getElementById("zoomLabel").lastChild.textContent = ` ${{Math.round(zoom * 100)}}%`;
+    }}
+
+    function adjZoom(delta) {{ setZoom(zoom + delta); }}
+
+    function prefetch(p) {{
+      if (p >= 1 && p <= totalPages) {{
+        const pre = new Image();
+        pre.src = `/_pdf_page/${{fileQ}}?page=${{p}}&dpi=130`;
+      }}
+    }}
+
+    function renderPage(target, syncInput = true) {{
+      if (!totalPages) return;
+      page = Math.min(Math.max(1, parseInt(target, 10) || 1), totalPages);
+      document.getElementById("counter").textContent = `${{page}} / ${{totalPages}}`;
+      document.getElementById("pageLabel").textContent = `Page ${{page}} of ${{totalPages}}`;
+      document.getElementById("prevBtn").disabled = page <= 1;
+      document.getElementById("nextBtn").disabled = page >= totalPages;
+      if (syncInput && document.activeElement !== jumpEl) jumpEl.value = page;
+
+      viewport.classList.add("loading");
+      document.getElementById("statusText").textContent = "Rendering";
+      imgEl.alt = `Page ${{page}}`;
+      imgEl.src = `/_pdf_page/${{fileQ}}?page=${{page}}&dpi=130`;
+      viewport.scrollTop = 0;
+      viewport.scrollLeft = 0;
+
+      const dlPdf = document.getElementById("dlPdfBtn");
+      const dlPng = document.getElementById("dlPngBtn");
+      dlPdf.href = `/_pdf_page_pdf/${{fileQ}}?page=${{page}}`;
+      dlPdf.innerHTML = `{ICONS["dl"].replace('"', "'")} Page ${{page}} (PDF)`;
+      dlPng.href = `/_pdf_page/${{fileQ}}?page=${{page}}&dpi=180&download=1`;
+
+      prefetch(page + 1);
+      prefetch(page - 1);
+    }}
+
+    imgEl.addEventListener("load", () => {{
+      viewport.classList.remove("loading");
+      document.getElementById("statusText").textContent = "Ready";
+    }});
+
+    function step(delta) {{ renderPage(page + delta, true); }}
+
+    jumpEl.addEventListener("input", () => {{
+      clearTimeout(jumpTimer);
+      const raw = jumpEl.value.trim();
+      if (!raw) return;
+      jumpTimer = setTimeout(() => renderPage(raw, false), 220);
+    }});
+
+    jumpEl.addEventListener("keydown", (e) => {{
+      if (e.key === "Enter") {{
+        clearTimeout(jumpTimer);
+        renderPage(jumpEl.value, true);
+      }}
+    }});
+
+    document.addEventListener("keydown", (e) => {{
+      if (document.activeElement === jumpEl) return;
+      if (e.key === "ArrowLeft") step(-1);
+      if (e.key === "ArrowRight") step(1);
+    }});
+
+    let lastTap = 0;
+    imgEl.addEventListener("touchend", (e) => {{
+      const now = Date.now();
+      if (now - lastTap < 320) {{
+        e.preventDefault();
+        setZoom(zoom > 1.05 ? 1 : 1.75);
+        lastTap = 0;
+      }} else {{
+        lastTap = now;
+      }}
+    }}, {{ passive: false }});
+    imgEl.addEventListener("dblclick", () => setZoom(zoom > 1.05 ? 1 : 1.75));
+
+    renderPage(1, true);
+  </script>
+</body>
+</html>"""
+    return html_doc.encode("utf-8")
+
+
+class HubHandler(SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=str(ROOT), **kwargs)
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        qs = parse_qs(parsed.query)
+
+        if path == "/favicon.ico":
+            self.send_response(200)
+            self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Content-Length", str(len(FAVICON_SVG)))
+            self.end_headers()
+            self.wfile.write(FAVICON_SVG)
+            return
+
+        if path == "/health":
+            usage = shutil.disk_usage(str(ROOT))
+            payload = {
+                "status": "ok",
+                "uptime_sec": int(time.time() - START_TIME),
+                "free_gb": round(usage.free / (1024 ** 3), 2),
+                "root": str(ROOT),
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
+        if path in ("/", "/index.html"):
+            data = build_hub_html()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        if path.startswith("/pdf-view/"):
+            pdf_name = path[len("/pdf-view/"):]
+            pdf_path = safe_resolve_pdf(pdf_name)
+            if not pdf_path:
+                self.send_error(404)
+                return
+            data = build_pdf_viewer_html(pdf_path)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        if path.startswith("/_pdf_page/"):
+            pdf_name = path[len("/_pdf_page/"):]
+            pdf_path = safe_resolve_pdf(pdf_name)
+            page_num = int(qs.get("page", ["1"])[0])
+            dpi = int(qs.get("dpi", ["130"])[0])
+            img_path = render_pdf_page_png(pdf_path, page_num - 1, dpi=dpi) if pdf_path else None
+            if not img_path or not img_path.exists():
+                self.send_error(404)
+                return
+            raw = img_path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            if qs.get("download", ["0"])[0] == "1":
+                self.send_header("Content-Disposition", f'attachment; filename="{pdf_path.stem}_page_{page_num}.png"')
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
+        if path.startswith("/_pdf_page_pdf/"):
+            pdf_name = path[len("/_pdf_page_pdf/"):]
+            pdf_path = safe_resolve_pdf(pdf_name)
+            page_num = int(qs.get("page", ["1"])[0])
+            raw = extract_single_page_pdf(pdf_path, page_num - 1) if pdf_path else None
+            if not raw:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Disposition", f'attachment; filename="{pdf_path.stem}_page_{page_num}.pdf"')
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
+        try:
+            return super().do_GET()
+        except ConnectionResetError:
+            pass
+
+
+if __name__ == "__main__":
+    ThreadingHTTPServer(("0.0.0.0", 8000), HubHandler).serve_forever()
